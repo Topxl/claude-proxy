@@ -1,0 +1,9 @@
+#!/usr/bin/env node
+const out=(o)=>process.stdout.write(JSON.stringify(o)+'\n');
+let fait=false;
+const go=()=>{ if(fait)return; fait=true;
+ out({type:'assistant',error:'invalid_request',message:{content:[{type:'text',text:"I can't help with this request. Start a new session."}]}});
+ out({type:'result',subtype:'error',is_error:true,result:"I can't help with this request."});
+ process.exit(1); };
+process.stdin.on('data',(d)=>{ if(String(d).includes('\n')) go(); });
+process.stdin.on('end',go);

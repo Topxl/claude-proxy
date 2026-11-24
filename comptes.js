@@ -129,11 +129,18 @@ export function choisir(demande = '', exclus = new Set()) {
   const comptes = liste();
   if (!comptes.length) return null;
   const libres = comptes.filter((c) => !exclus.has(c.nom) && disponible(c.nom));
+  // Compte « prive » (ex. ami) : servi seulement sur demande par son nom, jamais en repli.
+  // Un nom strict sans compte ou epuise rend null : le tour echoue, il ne tombe pas sur un autre compte.
+  const strict = (process.env.COMPTES_STRICTS || 'ami').split(',');
+  if (demande && (strict.includes(demande) || comptes.find((c) => c.nom === demande)?.prive)) {
+    return libres.find((c) => c.nom === demande) || null;
+  }
+  const publics = libres.filter((c) => !c.prive && !strict.includes(c.nom));
   if (demande) {
-    const voulu = libres.find((c) => c.nom === demande);
+    const voulu = publics.find((c) => c.nom === demande);
     if (voulu) return voulu;
   }
-  return libres[0] || null;
+  return publics[0] || null;
 }
 
 export function configure() {

@@ -1439,7 +1439,12 @@ const FATAL_PATTERNS = [
   /invalid api key/i,
   /credit balance/i,
   /out of extra usage/i,
+  /REFUS_MODELE/,
 ];
+
+// Refus du modele vu par Hermes (/anthropic) : le tour s'arrete, aucune reprise
+// ni bascule automatique (risque de ban, VJ 24/11). L'erreur arrive dans le chat.
+const MARQUE_REFUS = 'REFUS_MODELE : le modele a refuse cette demande. Tour arrete, rien n\'a ete relance. Choisis : /model pour un autre modele, ou reformule.';
 
 // Le CLI ecrit sur stderr des avertissements qui ne sont PAS des pannes :
 // dossier non marque comme fiable, warnings de Node, mises a jour. Quand ils
@@ -1898,10 +1903,10 @@ function runClaude({ prompt, system, spec, images, sessionArgs, compte = comptes
           const msg = extractText(evt.message?.content) || evt.error || 'Erreur du CLI claude.';
           // Refus de contenu (« can't help with this ») : reponse legitime, pas
           // une panne. On la renvoie comme texte au lieu de rejeter.
-          if (estRefusContenu(msg)) {
+          if (estRefusContenu(msg) && !spec?.refusStop) {
             if (!full) { full = msg; (onDelta || onText)(msg); }
           } else {
-            failure = msg;
+            failure = estRefusContenu(msg) ? `${MARQUE_REFUS} ${msg}` : msg;
           }
           return;
         }
@@ -1915,10 +1920,10 @@ function runClaude({ prompt, system, spec, images, sessionArgs, compte = comptes
         }
       } else if (evt.type === 'result' && evt.is_error) {
         const msg = evt.result || 'Erreur du CLI claude.';
-        if (estRefusContenu(msg)) {
+        if (estRefusContenu(msg) && !spec?.refusStop) {
           if (!full) { full = msg; (onDelta || onText)(msg); }
         } else {
-          failure = msg;
+          failure = estRefusContenu(msg) ? `${MARQUE_REFUS} ${msg}` : msg;
         }
       }
     }
@@ -2518,6 +2523,7 @@ async function handleMessages(req, res) {
 
   try {
     const spec = parseModelSpec(model, req.body);
+    spec.refusStop = req.path.startsWith('/anthropic');
     if (!spec.model) {
       res.status(400).json({ type: 'error', error: { type: 'invalid_request_error',
         message: 'Modèle Claude invalide ou absent. Aucun remplacement automatique.' } });
