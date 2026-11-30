@@ -2,7 +2,7 @@
   "_commentaire": [
     "Réglages partagés du projet, versionnés (settings.local.json reste personnel).",
     "Principe : ce qui LIT passe sans demander, ce qui ÉCRIT en production",
-    "demande, ce qui est irréversible est traité par .claude/hooks/bash_guard.py,",
+    "demande, ce qui est irréversible est traité par .claude/hooks/bash_guard_projet.py (lancé par la garde globale),",
     "qui bloque en expliquant le remède plutôt qu'en disant non."
   ],
   "permissions": {
@@ -48,8 +48,8 @@
   },
   "respectGitignore": true,
   "_hooks_pourquoi": [
-    "bash_guard.py porte l'irréversible, jamais le style.",
-    "stuck_detector.py fait la prise de hauteur quand la session patine.",
+    "bash_guard_projet.py porte l'irréversible, jamais le style.",
+    "~/.claude/hooks/stuck_detector.py (global) fait la prise de hauteur quand la session patine.",
     "deploy_report.sh est POSÉ mais PAS branché : il remonte le verdict d'un",
     "déploiement asynchrone en lisant .claude/deploy_status.json. Le brancher",
     "en UserPromptSubmit le jour où un scripts/deploy_*.sh écrit ce fichier,",
@@ -58,29 +58,6 @@
     "ses skills dans le prompt de chaque session qui le voit."
   ],
   "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/bash_guard.py\"",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/stuck_detector.py\"",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
     "SessionStart": [
       {
         "matcher": "startup",

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+GARDE_COMPLETE = True  # la garde globale s'efface : ce fichier est la garde entière (copie historique qui modifie aussi les règles communes).
 """PreToolUse : bloque les commandes qui peuvent couper la prod ou fuiter un secret.
 
 Un hook n'est pas une redite de CLAUDE.md. Ce qui est écrit dans un document
@@ -195,25 +196,28 @@ for _seg in re.split(r"&&|\|\||;|\n|\|", cmd):
 # Chaque règle dit en une ligne ce qu'elle empêche. Rien pour le style.
 
 # Suicide collectif des sous-agents : les sous-agents `claude` sont des
-# enfants de claude-proxy.service. Un agent qui redemarre ce service (ou
-# hermes-gateway, qui l'entraine) tue donc tous ses confreres ET lui-meme.
-# Remede : editer l'unite, puis demander a VJ de la recharger, ou passer par
-# scripts/redemarrer-au-calme.sh qui attend la fin des tours.
-_SERVICES_VITAUX = ("claude-proxy", "hermes-gateway")
+# enfants de claude-proxy.service. Un agent qui redemarre ce service tue donc
+# tous ses confreres ET lui-meme.
+# Remede historique (avant le 30/11) : attendre le calme. Aujourd'hui : relance-tout.
+# 2026-11-30 (VJ) : restart de claude-proxy autorise. KillMode=process garde les CLI,
+# le nouveau proxy retrouve les tours sur disque (tests survie, orphelin). Seuls stop/kill restent bloques.
+# 2026-11-30 : hermes-gateway retire. Pendant son arret, gateway_state.json vaut
+# « draining » : claude-proxy garde le tour en orphelin et le nouveau gateway le
+# reprend (essai du restart brut le 30/11 : 159 car. rejoues, aucun doublon).
+_SERVICES_VITAUX = ("claude-proxy",)
 # 2026-10-28 : verbe ET service dans le meme appel systemctl (7 faux refus
 # quand le verbe et le nom du service etaient dans 2 commandes differentes).
 _SYSTEMCTL = re.findall(
     r"systemctl\s+(?:--\S+\s+)*(?:restart|stop|kill|reload-or-restart|try-restart)\s+[^;&|\n]*", cmd)
 if _SYSTEMCTL and not re.search(r"\bVJ_AUTORISE_REDEM=1\b", cmd):  # ordre ecrit de VJ, 2026-11-01
-    cmd_sys = " ".join(_SYSTEMCTL)
+    cmd_sys = " ".join(c for c in _SYSTEMCTL if re.search(r"\s(?:stop|kill)\s", c))
     # Les instances distantes suffixées (claude-proxy-<nom>) n'hebergent
     # aucun sous-agent de cette machine : elles ne sont pas vitales ici.
     for _svc in _SERVICES_VITAUX:
         if re.search(re.escape(_svc) + r"(?![-\w])", cmd_sys):
             deny(
-                f"« {_svc} » heberge les sous-agents en cours : le redemarrer "
-                "les tue tous, y compris celui qui lance la commande. "
-                "Edite l'unite si tu veux, mais laisse VJ la recharger."
+                f"« {_svc} » porte les tours en cours : stop ou kill le laisse coupe. "
+                "Utilise restart (les CLI survivent, KillMode=process)."
             )
 
 
