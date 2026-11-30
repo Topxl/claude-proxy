@@ -108,9 +108,10 @@ const enfant = async (but) => {
   const r9 = await fetch(U, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: ac.signal,
     body: JSON.stringify({ model: 'claude-opus-5', max_tokens: 100, stream: true, system: 'You are a focused subagent.',
       messages: [{ role: 'user', content: but }] }) });
-  const dec = new TextDecoder(); let vu = '';
-  for await (const c of r9.body) { vu += dec.decode(c); if (vu.includes('AAA')) break; }
+  // Le proxy retient le texte d'une sous-tache jusqu'a la fin : on coupe au bout de 800 ms.
+  await pause(800);
   ac.abort();
+  r9.body.cancel().catch(() => {});
 };
 const avant9 = lancements().length;
 await Promise.all([enfant('Sous-tache numero un : audite le module paiement'), enfant('Sous-tache numero deux : audite le module stock')]);
@@ -126,4 +127,15 @@ verifie(a.code === 200 && a.etat === 'fini' && a.texte === 'AAABBB' && b.code ==
 verifie((await lire('Sous-tache numero un : audite le module paiement')).code === 404, 'resultat : orphelin libere apres lecture (404)');
 verifie((await lire('demande que personne na lancee')).code === 404, 'resultat : demande inconnue, 404');
 verifie(lancements().length === avant9 + 2, 'resultat : aucun CLI relance');
+// 10. sous-tache relancee par un hook Stop : reponse, outil, 2e reponse. Seule la derniere part.
+{
+  const avant10 = lancements().length;
+  const t10 = await (await fetch(U, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-opus-5', max_tokens: 100, stream: true, system: 'You are a focused subagent.',
+      messages: [{ role: 'user', content: 'Sous-tache DOUBLE : reponds deux fois' }] }) })).text();
+  verifie(nb(t10, /AAA/g) === 0 && nb(t10, /BBB/g) === 1 && lancements().length === avant10 + 1, 'sous-tache : seul le dernier segment livre');
+  const t11 = await (await fetch(U, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: corps('Hermes QG, thread: 1111', 'DOUBLE hors sous-tache') })).text();
+  verifie(nb(t11, /AAA/g) === 1 && nb(t11, /BBB/g) === 1, 'tour normal : tout le texte reste livre');
+}
 process.exit(echecs ? 1 : 0);

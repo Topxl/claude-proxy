@@ -1860,7 +1860,7 @@ function runClaude({ prompt, system, spec, images, sessionArgs, compte = comptes
           if (d.type === 'text_delta' && d.text) {
             if (aSeparer) {
               aSeparer = false;
-              if (full.trim()) { full += '\n\n'; onDelta('\n\n'); }
+              if (full.trim()) { full += '\n\n'; onDelta('\n\n', true); }
             }
             full += d.text;
             const sortie = filtre ? filtre.push(d.text) : d.text;
@@ -2146,7 +2146,7 @@ async function runClaudeWithRetry(payload, onText, label, hooks = {}) {
     // meme `emitted` pour NE PAS retry (et re-emettre) apres avoir deja streame.
     let guardedHooks = hooks;
     if (typeof hooks.onDelta === 'function') {
-      guardedHooks = { ...guardedHooks, onDelta: (t) => { emitted = true; hooks.onDelta(t); } };
+      guardedHooks = { ...guardedHooks, onDelta: (t, nouveau) => { emitted = true; hooks.onDelta(t, nouveau); } };
     }
     if (typeof hooks.onEvent === 'function') {
       guardedHooks = { ...guardedHooks, onEvent: (e) => { emitted = true; hooks.onEvent(e); } };
@@ -2514,6 +2514,10 @@ async function respondStreaming(res, { messagesTour, prompt, system, spec, image
   }, KEEPALIVE_MS);
 
   let outputText = '';
+  // Sous-tache delegate_task : Hermes garde tout le texte comme resume. Un hook Stop qui relance
+  // le CLI lui fait reecrire sa reponse (« OK » 2 fois, 30/11) : seul le dernier segment part, a la fin.
+  let sousTache = /^You are a focused subagent/.test(String(system || '').trimStart());
+  let segment = '';
   let child = null;
   let aborted = false;
   // Partage avec runClaudeWithRetry : coupe les relances et tue un fils tardif.
@@ -2549,8 +2553,13 @@ async function respondStreaming(res, { messagesTour, prompt, system, spec, image
 
   try {
     // Temps reel : texte + journal d'outils, token par token, dans le bloc 0.
-    const onDelta = (text) => {
+    const onDelta = (text, nouveau) => {
       if (!text) return;
+      if (sousTache) {
+        lastCliActivity = Date.now();
+        segment = nouveau ? '' : segment + text;
+        return;
+      }
       outputText += text;
       lastCliActivity = Date.now();
       vol.touche(outputText.length);
@@ -2571,6 +2580,10 @@ async function respondStreaming(res, { messagesTour, prompt, system, spec, image
     });
     child = emit.child || null;
     await promise;
+    if (sousTache && segment) {
+      sousTache = false;
+      onDelta(segment);
+    }
 
     send('content_block_stop', { type: 'content_block_stop', index: 0 });
     send('message_delta', {

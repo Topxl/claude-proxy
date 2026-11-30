@@ -7,11 +7,19 @@ const dossier = process.env.FAUX_DIR;
 appendFileSync(`${dossier}/lancements`, `${process.pid}\n`);
 const __flux = process.argv[process.argv.indexOf('--input-format') + 1] === 'stream-json';
 let fait = false;
+let entree = '';
 const go = () => {
   if (fait) return; fait = true;
   ev({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
   ev({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'AAA' } });
   setTimeout(() => {
+    // DOUBLE : reponse, outil, puis 2e reponse (hook Stop qui relance le CLI).
+    if (entree.includes('DOUBLE')) {
+      ev({ type: 'content_block_stop', index: 0 });
+      ev({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', name: 'Bash' } });
+      ev({ type: 'content_block_stop', index: 1 });
+      ev({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+    }
     ev({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'BBB' } });
     ev({ type: 'content_block_stop', index: 0 });
     out({ type: 'assistant', message: { content: [{ type: 'text', text: 'AAABBB' }] } });
@@ -19,6 +27,6 @@ const go = () => {
     process.exit(0);
   }, Number(process.env.FAUX_MS) || 2500);
 };
-process.stdin.on('data', () => {});
+process.stdin.on('data', (d) => { entree += d; });
 process.stdin.on('end', go);
 if (__flux) process.stdin.on('data', (d) => { if (String(d).includes('\n')) go(); });
