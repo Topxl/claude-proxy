@@ -189,22 +189,16 @@ for _seg in re.split(r"&&|\|\||;|\n|\|", cmd):
 #
 # Chaque règle dit en une ligne ce qu'elle empêche. Rien pour le style.
 
-# Suicide collectif des sous-agents : les sous-agents `claude` sont des
-# enfants de claude-proxy.service. Un agent qui redemarre ce service (ou
-# hermes-gateway, qui l'entraine) tue donc tous ses confreres ET lui-meme.
-# Remede : editer l'unite, puis demander a VJ de la recharger, ou passer par
-# scripts/redemarrer-au-calme.sh qui attend la fin des tours.
+# Depuis le 2026-11-30, restart est sur : KillMode=process garde les CLI du proxy,
+# hermes-relance draine le gateway. Seuls stop et kill coupent les tours.
+# Commande unique de relance : ~/.local/bin/relance-tout (VJ, 01/12).
 _SERVICES_VITAUX = ("claude-proxy", "hermes-gateway")
-if re.search(r"\bsystemctl\b", cmd) and re.search(
-    r"\b(restart|stop|kill|reload-or-restart|try-restart)\b", cmd
-):
-    for _svc in _SERVICES_VITAUX:
-        if _svc in cmd:
-            deny(
-                f"« {_svc} » heberge les sous-agents en cours : le redemarrer "
-                "les tue tous, y compris celui qui lance la commande. "
-                "Edite l'unite si tu veux, mais laisse VJ la recharger."
-            )
-
+_ARRETS = re.findall(r"systemctl\s+(?:--\S+\s+)*(?:stop|kill)\s+[^;&|\n]*", cmd)
+for _svc in _SERVICES_VITAUX:
+    if any(re.search(re.escape(_svc) + r"(?![-\w])", c) for c in _ARRETS):
+        deny(
+            f"« {_svc} » porte les tours en cours : stop ou kill le laisse coupe. "
+            "Relance par ~/.local/bin/relance-tout (restart sans coupure)."
+        )
 
 sys.exit(0)
