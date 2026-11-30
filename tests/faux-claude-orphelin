@@ -1,0 +1,24 @@
+#!/usr/bin/env node
+// Faux CLI lent pour tests/orphelin.sh : AAA, 2,5 s de travail, BBB. Note son pid et ses lancements.
+import { appendFileSync } from 'node:fs';
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const ev = (event) => out({ type: 'stream_event', event });
+const dossier = process.env.FAUX_DIR;
+appendFileSync(`${dossier}/lancements`, `${process.pid}\n`);
+const __flux = process.argv[process.argv.indexOf('--input-format') + 1] === 'stream-json';
+let fait = false;
+const go = () => {
+  if (fait) return; fait = true;
+  ev({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+  ev({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'AAA' } });
+  setTimeout(() => {
+    ev({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'BBB' } });
+    ev({ type: 'content_block_stop', index: 0 });
+    out({ type: 'assistant', message: { content: [{ type: 'text', text: 'AAABBB' }] } });
+    out({ type: 'result', subtype: 'success', result: 'AAABBB', usage: { input_tokens: 1, output_tokens: 2 } });
+    process.exit(0);
+  }, Number(process.env.FAUX_MS) || 2500);
+};
+process.stdin.on('data', () => {});
+process.stdin.on('end', go);
+if (__flux) process.stdin.on('data', (d) => { if (String(d).includes('\n')) go(); });

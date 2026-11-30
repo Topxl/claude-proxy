@@ -7,7 +7,9 @@ import os from 'node:os';
 import {
   readFileSync, writeFileSync, renameSync, mkdirSync, existsSync, readdirSync,
 } from 'node:fs';
-import { unlinkSync, statSync, appendFile, appendFileSync } from 'node:fs';
+import { unlinkSync, statSync, appendFile, appendFileSync, closeSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import * as tours from './tours.js';
 
 // Prompts systeme trop gros pour argv (voir E2BIG plus bas). Purge au
 // demarrage de tout ce qui date de plus de 24 h : ces fichiers ne servent
@@ -739,10 +741,6 @@ function planifierSauvegarde() {
   if (typeof sauvegardePlanifiee.unref === 'function') sauvegardePlanifiee.unref();
 }
 
-for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.on(sig, () => { try { sauverSessions(); } catch (_) {} try { ecrireCumuls(); } catch (_) {} process.exit(0); });
-}
-
 const SEP_ROLE = String.fromCharCode(30);
 const SEP_MSG = String.fromCharCode(31);
 
@@ -1088,7 +1086,7 @@ function promptElague(messages, promptAplati) {
   return promptAplati;
 }
 
-function planifierSession(messages, promptAplati, imagesAplati, dossier, system = '') {
+function planifierSession(messages, promptAplati, imagesAplati, dossier, system = '', modele = '') {
   if (!RESUME_ACTIF) return null;
   const famille = familleDe(system);
   purgerSessions();
@@ -1136,6 +1134,13 @@ function planifierSession(messages, promptAplati, imagesAplati, dossier, system 
      * prefixe est repaye une fois.
      */
     && entry.dir === dossier
+    /*
+     * Bascule de modele (VJ, 2026-11-25) : le cache est propre a chaque modele,
+     * tout l'historique est reecrit de toute facon. On repart donc sur une
+     * session neuve, elaguee par promptElague, au lieu de reprendre le journal
+     * CLI complet. Les entrees d'avant ce correctif n'ont pas de modele.
+     */
+    && (!entry.modele || !modele || entry.modele === modele)
     && avantDernier && avantDernier.role === 'assistant'
     && (texte || imagesDernier.length),
   );
@@ -1172,7 +1177,7 @@ function planifierSession(messages, promptAplati, imagesAplati, dossier, system 
   }
 
   const neuve = {
-    id: randomUUID(), tours: 0, busy: true, ts: Date.now(), dir: dossier, topic,
+    id: randomUUID(), tours: 0, busy: true, ts: Date.now(), dir: dossier, topic, modele,
   };
   let motif;
   if (messages.length < 3) motif = 'debut-conversation';
@@ -1185,6 +1190,7 @@ function planifierSession(messages, promptAplati, imagesAplati, dossier, system 
     motif = `chaine-introuvable ${diagnostiquerRupture(signature(messages.slice(0, -2)))} cles=${sessions.size} essais=${essais.slice(0, 6).join(',')}`;
   }
   else if (entry.dir !== dossier) motif = `dossier-change ${entry.dir} -> ${dossier}`;
+  else if (entry.modele && modele && entry.modele !== modele) motif = `changement-modele ${entry.modele} -> ${modele}`;
   else if (entry.busy) motif = 'session-occupee';
   else if (entry.tours >= SESSION_TOURS_MAX) motif = 'plafond-tours';
   else if (!avantDernier || avantDernier.role !== 'assistant') motif = `avant-dernier=${avantDernier ? avantDernier.role : 'absent'}`;
@@ -1744,6 +1750,8 @@ function runClaude({ prompt, system, spec, images, sessionArgs, compte = comptes
     // l'ecriture coute 1,25 fois et le debut commun reste relu (teste a la main).
     const cache5m = (spec?.client || sourceDe(system, prompt)) === 'auxiliaire'
       ? { FORCE_PROMPT_CACHING_5M: '1' } : {};
+    // Flux et erreurs dans des fichiers (tours.js) : le CLI survit au proxy.
+    const disque = tours.ouvrirTour(tour);
     const child = spawn(CLAUDE_BIN, args, {
       cwd: dossier,
       env: {
@@ -1752,7 +1760,7 @@ function runClaude({ prompt, system, spec, images, sessionArgs, compte = comptes
         // Jeton du compte choisi (comptes.js) ; sans compte, celui de l'unite.
         ...(compte ? { CLAUDE_CODE_OAUTH_TOKEN: compte.jeton } : {}),
       },
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: ['pipe', disque.fdOut, disque.fdErr],
       // Groupe de process dedie : voir tuerArbre(). Sans cela, /stop laissait
       // vivre tous les petits-enfants du tour.
       detached: true,
@@ -1763,6 +1771,27 @@ function runClaude({ prompt, system, spec, images, sessionArgs, compte = comptes
     child.tour = tour;
     liveChildren.add(child);
     child.once('close', () => liveChildren.delete(child));
+    closeSync(disque.fdOut); closeSync(disque.fdErr);
+    // Reprenable par un autre proxy : tour en stream, avec une cle d'orphelin.
+    const cleOrph = hooks.cleOrph && !spec?.relaisMcp ? hooks.cleOrph : null;
+    tours.ecrireMeta(disque.dir, {
+      tour, pid: child.pid, proprietaire: process.pid, cle: cleOrph, trace: Boolean(trace),
+      noTools: Boolean(spec?.noTools), ts: Date.now(), detache: false,
+    });
+    if (cleOrph) { child.persistant = true; child.surArret = hooks.surArret || null; }
+    child.dirTour = disque.dir;
+    const flux = new EventEmitter();
+    child.suivi = tours.suivreFichier(path.join(disque.dir, 'flux.jsonl'), {
+      onData: (t) => flux.emit('data', t),
+      onDepasse: () => { console.warn(`[tour] flux > ${tours.FLUX_MAX} octets : tour tue`); failure = failure || 'Flux du CLI trop gros.'; tuerArbre(child, 'SIGKILL', { toutLeTour: true }); },
+    });
+    child.once('close', (code) => {
+      if (child.detache) return;
+      child.suivi.drain(); child.suivi.stop();
+      stderr = tours.lireFin(path.join(disque.dir, 'stderr.txt'));
+      tours.supprimerTour(disque.dir);
+      flux.emit('close', code);
+    });
 
     let buffer = '';
     let stderr = '';
@@ -1928,7 +1957,7 @@ function runClaude({ prompt, system, spec, images, sessionArgs, compte = comptes
       }
     }
 
-    child.stdout.on('data', (chunk) => {
+    flux.on('data', (chunk) => {
       buffer += chunk;
       let idx;
       while ((idx = buffer.indexOf('\n')) !== -1) {
@@ -1947,14 +1976,13 @@ function runClaude({ prompt, system, spec, images, sessionArgs, compte = comptes
       }
     });
 
-    child.stderr.on('data', (chunk) => { stderr += chunk; });
-
     child.on('error', (error) => {
       clearTimeout(timer);
+      child.suivi.stop(); tours.supprimerTour(disque.dir);
       reject(Object.assign(error, { stderr }));
     });
 
-    child.on('close', (code) => {
+    flux.on('close', (code) => {
       clearTimeout(timer);
       if (pilote) { pilote.ferme = true; if (pilotables.get(topicTour) === pilote) pilotables.delete(topicTour); }
       // Plusieurs tours dans le meme process (steer) : additionner leur usage.
@@ -2188,7 +2216,8 @@ async function runClaudeWithRetry(payload, onText, label, hooks = {}) {
   abandonnerSession(payload.sess);
   health.lastFailureAt = new Date().toISOString();
   health.lastFailure = String(lastError?.message || 'inconnu').slice(0, 300);
-  health.consecutiveFailures += 1;
+  // Tous les comptes a court n'est pas une panne du proxy : le routeur bascule, sans alerte.
+  if (!lastError?.tousEpuises) health.consecutiveFailures += 1;
   health.totalFailures += 1;
   throw lastError;
 }
@@ -2210,13 +2239,218 @@ function messageEnvelope({ model, inputTokens }) {
   };
 }
 
+/*
+ * Orphelins : un tour dont le client a raccroche PENDANT une relance douce du
+ * gateway (marqueur frais) continue en memoire au lieu d'etre tue. Le gateway
+ * rejoue le tour : meme historique, dernier message reecrit (note de reprise).
+ * Cle = topic + empreinte de l'historique SANS le dernier message : stable a la
+ * reecriture, contrairement a l'empreinte exacte ou a sess (planifierSession
+ * l'a deja consommee, la rejouer donnerait une session neuve).
+ * shortcut: un vrai nouveau message sur le meme historique serait aussi servi
+ * par l'orphelin ; borne par la fenetre du marqueur et les 30 min.
+ */
+const RELANCE_MARQUEUR = process.env.RELANCE_MARQUEUR
+  || path.join(process.env.HERMES_HOME || path.join(os.homedir(), '.hermes'), 'cache', 'relance-en-cours');
+const RELANCE_FRAIS_MS = Number(process.env.RELANCE_FRAIS_MS) || 10 * 60_000;
+const ORPHELIN_TTL_MS = Number(process.env.ORPHELIN_TTL_MS) || 30 * 60_000;
+const ORPHELINS_MAX = 20;
+const ORPHELIN_CARS_MAX = 4_000_000;
+const orphelins = new Map();
+
+// Etat publie par Hermes (gateway_state.json) : "draining" pendant tout arret doux, qu'il vienne
+// de hermes-relance ou du /restart Telegram. Lu ici pour ne rien patcher dans Hermes (survit aux mises a jour).
+const GATEWAY_ETAT = process.env.GATEWAY_ETAT
+  || path.join(process.env.HERMES_HOME || path.join(os.homedir(), '.hermes'), 'gateway_state.json');
+function gatewayEnDrain() {
+  try { return JSON.parse(readFileSync(GATEWAY_ETAT, 'utf8')).gateway_state === 'draining'; } catch { return false; }
+}
+
+function relanceEnCours() {
+  try { if (Date.now() - statSync(RELANCE_MARQUEUR).mtimeMs < RELANCE_FRAIS_MS) return true; } catch { /* pas de marqueur */ }
+  return gatewayEnDrain();
+}
+
+function cleOrphelin(messages, system) {
+  return `${topicDe(system) || ''}:${empreinteAvec(messages.slice(0, -1), 'exact', familleDe(system))}`;
+}
+
+// Reprise auto du gateway : l'historique rejoue n'est pas forcement identique a l'original
+// (message du tour persiste entre-temps). Un topic = une session : on y prend son orphelin.
+// shortcut: le topic est le seul numero de thread ; deux groupes au meme numero se confondraient, a durcir si ca arrive.
+const RE_NOTE_REPRISE = /\[System note: The previous turn was interrupted by a gateway/;
+function orphelinPour(messages, system) {
+  const exact = orphelins.get(cleOrphelin(messages, system));
+  if (exact) return exact;
+  const t = topicDe(system);
+  if (!t || !RE_NOTE_REPRISE.test(extractText(messages.at(-1)?.content))) return null;
+  for (const [cle, o] of orphelins) if (cle.startsWith(`${t}:`)) return o;
+  return null;
+}
+
+function liberer(o) {
+  clearTimeout(o.timer);
+  if (orphelins.get(o.cle) === o) orphelins.delete(o.cle);
+}
+
+function creerOrphelin(cle, texte, vise, ageMs = 0) {
+  const vieux = orphelins.get(cle);
+  if (vieux) { liberer(vieux); if (vieux.etat === 'run' && vieux.vise()) tuerArbre(vieux.vise(), 'SIGKILL', { toutLeTour: true }); }
+  while (orphelins.size >= ORPHELINS_MAX) {
+    const plus = orphelins.values().next().value;
+    liberer(plus);
+    if (plus.etat === 'run' && plus.vise()) tuerArbre(plus.vise(), 'SIGKILL', { toutLeTour: true });
+  }
+  const o = { cle, texte, fin: [], etat: 'run', abo: null, vise, attente: null, timer: null };
+  const armer = () => {
+    clearTimeout(o.timer);
+    const reste = ageMs ? Math.max(1000, ORPHELIN_TTL_MS - ageMs) : ORPHELIN_TTL_MS;
+    ageMs = 0;
+    o.timer = setTimeout(() => {
+      liberer(o);
+      if (o.etat === 'run' && o.vise()) tuerArbre(o.vise(), 'SIGKILL', { toutLeTour: true });
+    }, reste);
+    o.timer.unref?.();
+  };
+  armer();
+  o.armer = armer;
+  o.recevoir = (event, data) => {
+    const t = event === 'content_block_delta' ? data?.delta?.text : '';
+    if (t) {
+      o.texte += t;
+      if (o.texte.length > ORPHELIN_CARS_MAX) { liberer(o); o.abo = null; if (o.vise()) tuerArbre(o.vise(), 'SIGKILL', { toutLeTour: true }); return; }
+    } else if (event !== 'ping' && event !== 'content_block_delta') o.fin.push([event, data]);
+    o.abo?.(event, data);
+  };
+  orphelins.set(cle, o);
+  return o;
+}
+
+/** Une requete rejoue un tour orphelin : texte deja produit, puis suite en direct. */
+// Texte deja livre par l'ancien gateway (stream coupe, message persiste) : la reprise ne le renvoie pas,
+// sinon Telegram l'affiche 2 fois. Preuve exigee : un message assistant de l'historique le contient.
+function dejaLivre(o, messages) {
+  const debut = o.texte.slice(0, o.emis || 0).trim();
+  if (!debut) return 0;
+  const vu = (messages || []).some((m) => m.role === 'assistant' && extractText(m.content).includes(debut));
+  return vu ? o.emis : 0;
+}
+
+async function reprendreOrphelin(res, o, { model, inputTokens, messages }) {
+  liberer(o);
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  const send = (event, data) => {
+    if (!res.writableEnded && !res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  send('message_start', { type: 'message_start', message: messageEnvelope({ model, inputTokens }) });
+  send('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+  const saut = dejaLivre(o, messages);
+  const rejeu = o.texte.slice(saut);
+  if (rejeu) send('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: rejeu } });
+  console.log(`[orphelin] repris ${o.etat}, ${rejeu.length} car rejoues, ${saut} deja livres`);
+  o.surReprise?.();
+  // Bouton d'arret sur la reprise : sans marqueur, on tue le fils comme avant.
+  const surFermeture = () => {
+    o.abo = null;
+    if (o.etat === 'run' && o.vise() && !relanceEnCours()) tuerArbre(o.vise(), 'SIGKILL', { toutLeTour: true });
+  };
+  res.on('close', surFermeture);
+  if (o.etat === 'run') {
+    await new Promise((resolve) => { o.abo = send; o.attente = resolve; });
+  } else for (const [e, d] of o.fin) send(e, d);
+  res.off('close', surFermeture);
+  if (!res.writableEnded) res.end();
+}
+
+/*
+ * Orphelins persistants : au SIGTERM du proxy, les CLI des tours en stream sont
+ * laisses vivants (detacherTours). Le proxy suivant relit leur dossier
+ * (tours.js : meta.json, flux.jsonl) et les range parmi les orphelins, avec le
+ * texte deja produit ; une requete de meme cle les reclame comme les autres.
+ * Un tour dont le proxy est mort sans SIGTERM (crash) est repris de la meme facon.
+ */
+function detacherTours() {
+  for (const child of [...liveChildren]) {
+    if (!child.persistant || !child.dirTour) continue;
+    child.detache = true;
+    child.suivi?.stop();
+    tours.ecrireMeta(child.dirTour, { detache: true, detacheTs: Date.now() });
+    liveChildren.delete(child);
+    console.log(`[arret] tour ${child.tour} laisse vivant (pid ${child.pid}), repris par le prochain proxy`);
+    child.surArret?.();
+  }
+}
+
+function evenementsFin(lecteur, texte) {
+  const r = lecteur.result;
+  if (r && !r.is_error && texte.trim()) {
+    return [
+      ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+      ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null },
+        usage: { output_tokens: r.usage?.output_tokens ?? estimateTokens(texte) } }],
+      ['message_stop', { type: 'message_stop' }],
+    ];
+  }
+  return [['error', { type: 'error', error: { type: 'api_error',
+    message: String(r?.result || 'Tour interrompu : le CLI s\'est arrete sans resultat.').slice(0, 2000) } }]];
+}
+
+function adopterTour(nom) {
+  const dir = path.join(tours.TOURS_DIR, nom);
+  const m = tours.lireMeta(dir);
+  if (!m?.cle || m.reclame) return false;
+  if (!m.detache && tours.procVivant(m.proprietaire)) return false; // un autre proxy le porte
+  const ref = Math.max(m.detacheTs || 0, statSync(path.join(dir, 'flux.jsonl')).mtimeMs);
+  const age = Date.now() - ref;
+  if (age >= ORPHELIN_TTL_MS) return false; // le balayage s'en charge
+  const lecteur = new tours.LecteurFlux({ trace: m.trace, filtre: m.noTools ? filtreOutilStream() : null, ligneOutil });
+  const fichier = path.join(dir, 'flux.jsonl');
+  let texte = '';
+  let o = null;
+  const vivant = () => tours.cliVivant(m.pid, m.tour);
+  const suivi = tours.suivreFichier(fichier, {
+    onData: (t) => {
+      const nouveau = lecteur.push(t);
+      if (!nouveau) return;
+      if (o) o.recevoir('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: nouveau } });
+      else texte += nouveau;
+    },
+    onDepasse: () => tuerArbre({ pid: m.pid, tour: m.tour }, 'SIGKILL', { toutLeTour: true }),
+    pas: 50,
+  });
+  suivi.drain();
+  o = creerOrphelin(m.cle, texte, () => ({ pid: m.pid, tour: m.tour }), age);
+  o.surReprise = () => { try { tours.ecrireMeta(dir, { reclame: true }); } catch { /* dossier balaye */ } };
+  const finir = () => {
+    suivi.drain(); suivi.stop(); clearInterval(veille);
+    for (const [e, d] of evenementsFin(lecteur, o.texte)) o.recevoir(e, d);
+    o.etat = 'fini'; o.armer(); o.attente?.();
+  };
+  const veille = setInterval(() => { if (lecteur.fini || !vivant()) finir(); }, 100);
+  veille.unref?.();
+  if (lecteur.fini || !vivant()) finir();
+  console.log(`[orphelin] tour ${m.tour} retrouve sur disque (${o.etat}, ${o.texte.length} car)`);
+  return true;
+}
+
+function retrouverTours() {
+  tours.balayer({ ttlMs: ORPHELIN_TTL_MS, kill: (m) => tuerArbre({ pid: m.pid, tour: m.tour }, 'SIGKILL', { toutLeTour: true }) });
+  let noms = [];
+  try { noms = readdirSync(tours.TOURS_DIR); } catch { return; }
+  for (const nom of noms) { try { adopterTour(nom); } catch (e) { console.warn(`[orphelin] tour ${nom} illisible: ${e.message}`); } }
+}
+
 /**
  * Reponse SSE au format Messages. Hermes streame par defaut : sans ces
  * evenements il recoit 0 octet et boucle sur EmptyStreamError.
  * message_start part immediatement pour que le TTFB reste proche de zero
  * meme si le CLI met 10 s a repondre.
  */
-async function respondStreaming(res, { prompt, system, spec, images, sess, model, inputTokens, started, queueNotice }) {
+async function respondStreaming(res, { messagesTour, prompt, system, spec, images, sess, model, inputTokens, started, queueNotice }) {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
@@ -2224,7 +2458,9 @@ async function respondStreaming(res, { prompt, system, spec, images, sess, model
     'X-Accel-Buffering': 'no',
   });
 
+  let orph = null;
   const send = (event, data) => {
+    if (orph) { orph.recevoir(event, data); return; }
     if (res.writableEnded) return;
     res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
@@ -2267,7 +2503,19 @@ async function respondStreaming(res, { prompt, system, spec, images, sess, model
   // Porte-cle du process fils. runClaudeWithRetry y pose .child au spawn, qui peut
   // arriver bien apres cet appel si la requete passe par la file d'attente.
   const emit = () => {};
+  const cleOrph = cleOrphelin(messagesTour, system);
+  // Arret du proxy : le CLI continue, on lache seulement la connexion.
+  let proxyArrete = false;
+  const surArret = () => { proxyArrete = true; res.destroy(); };
   const onClose = () => {
+    if (proxyArrete) return;
+    if (relanceEnCours() && cleOrph) {
+      // Relance douce du gateway : le tour continue, le rejeu le reprendra.
+      orph = creerOrphelin(cleOrph, outputText, () => child || emit.child || null);
+      orph.emis = outputText.length;
+      console.warn(`[coupure] relance en cours : tour garde en orphelin (${outputText.length} car)`);
+      return;
+    }
     aborted = true;
     abandon.actif = true;
     // emit.child est la source de verite : la variable child peut encore etre nulle.
@@ -2300,6 +2548,7 @@ async function respondStreaming(res, { prompt, system, spec, images, sess, model
       onDelta,
       onUsage: (u) => { vraiUsage = u; },
       abandon,
+      cleOrph, surArret,
     });
     child = emit.child || null;
     await promise;
@@ -2335,6 +2584,7 @@ async function respondStreaming(res, { prompt, system, spec, images, sess, model
     // et le veilleur crierait a l'agent mort pour un tour qui allait tres bien.
     vol.fin('interrompu');
     res.off('close', onClose);
+    if (orph) { orph.etat = 'fini'; orph.armer(); orph.attente?.(); }
     if (!res.writableEnded) res.end();
   }
 }
@@ -2480,6 +2730,11 @@ async function handleMessages(req, res) {
     console.log(`[debug] cles=${Object.keys(req.body).join(',')} reste=${JSON.stringify(rest).slice(0, 600)}`);
   }
 
+  if (stream) {
+    const o = orphelinPour(messages, systemText);
+    if (o) { await reprendreOrphelin(res, o, { model, inputTokens, messages }); return; }
+  }
+
   const queueInfo = {};
   const waitStarted = Date.now();
   try {
@@ -2550,9 +2805,9 @@ async function handleMessages(req, res) {
       } });
       return;
     }
-    const sess = planifierSession(messages, prompt, images, cwdPourTopic(systemText), systemText);
+    const sess = planifierSession(messages, prompt, images, cwdPourTopic(systemText), systemText, model);
     const payload = {
-      prompt, system: systemText, spec, images, sess, model, inputTokens, started, queueNotice,
+      messagesTour: messages, prompt, system: systemText, spec, images, sess, model, inputTokens, started, queueNotice,
     };
     if (spec.relais) {
       // Un retour d'outil reprend le processus déjà ouvert.
@@ -2585,25 +2840,50 @@ app.post(['/v1/messages/count_tokens', '/anthropic/v1/messages/count_tokens'], (
 // KillMode=process : systemd ne signale que ce process. Chrome et le demon
 // OpenCLI, lances depuis un outil bash et donc heritiers du meme cgroup,
 // survivent au redemarrage. En contrepartie on nettoie nos enfants nous-memes.
-for (const signal of ['SIGTERM', 'SIGINT']) {
-  process.on(signal, () => {
-    console.log(`[arret] ${signal} : ${liveChildren.size} process claude a tuer.`);
-    for (const child of liveChildren) {
-      tuerArbre(child);
-    }
-    process.exit(0);
-  });
-}
-
 if (RESUME_ACTIF) chargerSessions();
 
-const server = app.listen(PORT, '127.0.0.1', () => {
+const server = app.listen({ port: PORT, host: '127.0.0.1', reusePort: true }, () => {
   console.log(`claude-proxy en ecoute sur http://localhost:${PORT}`);
   console.log(`POST /v1/messages et /anthropic/v1/messages  ->  ${CLAUDE_BIN} -p (stdin, stream-json)`);
   console.log(`concurrence max ${MAX_CONCURRENCY}, timeout ${TIMEOUT_MS} ms, settings ${CLAUDE_SETTINGS}`);
   console.log(`keepalive stream toutes les ${KEEPALIVE_MS} ms, silence max tolere ${KEEPALIVE_MAX_SILENCE_MS || 'illimite'}`);
 });
+try { retrouverTours(); } catch (e) { console.warn(`[orphelin] reprise des tours: ${e.message}`); }
+setInterval(() => tours.balayer({ ttlMs: ORPHELIN_TTL_MS, kill: (m) => tuerArbre({ pid: m.pid, tour: m.tour }, 'SIGKILL', { toutLeTour: true }) }), 5 * 60_000).unref();
 // Un stream de 30 min ne doit pas etre coupe par le timeout de socket d'Express.
 server.requestTimeout = 0;
 server.headersTimeout = 0;
 server.timeout = 0;
+
+// Arret en douceur : plus de nouvelle connexion, les tours en vol finissent
+// (plafond DRAIN_MS, 15 min), puis on sort. Avec reusePort, un nouveau process
+// peut deja ecouter et prendre les nouvelles requetes pendant ce drain.
+// Un 2e signal force l'arret. KillMode=process : Chrome/OpenCLI survivent.
+const DRAIN_MS = Number(process.env.DRAIN_MS) || 15 * 60 * 1000;
+let drainEnCours = false;
+function sortir() {
+  try { sauverSessions(); } catch (_) {}
+  try { ecrireCumuls(); } catch (_) {}
+  process.exit(0);
+}
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.on(signal, () => {
+    if (drainEnCours) {
+      console.log(`[arret] ${signal} repete : arret force, ${liveChildren.size} process tues.`);
+      for (const child of liveChildren) tuerArbre(child);
+      return sortir();
+    }
+    drainEnCours = true;
+    detacherTours();
+    console.log(`[arret] ${signal} : drain, ${liveChildren.size} process claude en vol (plafond ${DRAIN_MS} ms).`);
+    server.close();
+    const t0 = Date.now();
+    const veille = setInterval(() => {
+      if (liveChildren.size === 0 || Date.now() - t0 > DRAIN_MS) {
+        clearInterval(veille);
+        for (const child of liveChildren) tuerArbre(child);
+        sortir();
+      }
+    }, 250);
+  });
+}

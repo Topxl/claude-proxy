@@ -35,6 +35,10 @@ const LIMITE = [
   /usage limit reached/i,
   /limit reached\|\d{10}/i,
   /out of extra usage/i,
+  // Compte sans credit ou coupe (VJ, 28/11) : meme traitement, compte ecarte puis resonde 30 min plus tard.
+  /payment is past due/i,
+  /credit balance is too low/i,
+  /disabled Claude subscription access/i,
 ];
 // Reset illisible : on retente ce compte dans 30 min.
 const REPLI_MS = 30 * 60 * 1000;

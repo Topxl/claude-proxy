@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Faux CLI lent : repond comme faux-claude apres 4 s.
+sleep 4
+exec "$(dirname "$0")/faux-claude" "$@"
