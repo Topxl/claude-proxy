@@ -47,7 +47,8 @@ Installer la seule dependance (express) avec le gestionnaire de paquets de ton
 choix, en respectant le lockfile fourni, puis lancer :
 
 ```bash
-npm start
+pnpm install --frozen-lockfile
+pnpm start
 ```
 
 Le proxy ecoute sur le port `8000` par defaut.
