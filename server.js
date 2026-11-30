@@ -1775,7 +1775,7 @@ function runClaude({ prompt, system, spec, images, sessionArgs, compte = comptes
     // Reprenable par un autre proxy : tour en stream, avec une cle d'orphelin.
     const cleOrph = hooks.cleOrph && !spec?.relaisMcp ? hooks.cleOrph : null;
     tours.ecrireMeta(disque.dir, {
-      tour, pid: child.pid, proprietaire: process.pid, cle: cleOrph, trace: Boolean(trace),
+      tour, pid: child.pid, proprietaire: process.pid, cle: cleOrph, demande: cleOrph ? hooks.demande || '' : '', trace: Boolean(trace),
       noTools: Boolean(spec?.noTools), ts: Date.now(), detache: false,
     });
     if (cleOrph) { child.persistant = true; child.surArret = hooks.surArret || null; }
@@ -2271,7 +2271,17 @@ function relanceEnCours() {
 }
 
 function cleOrphelin(messages, system) {
-  return `${topicDe(system) || ''}:${empreinteAvec(messages.slice(0, -1), 'exact', familleDe(system))}`;
+  const t = topicDe(system);
+  // Sous-tache delegate_task d'Hermes : sans topic, 1 seul message. Sans la demande dans la cle, toutes
+  // les soeurs d'un lot partagent la cle vide et creerOrphelin tue les precedentes.
+  const base = !t && messages.length === 1 ? messages : messages.slice(0, -1);
+  return `${t || ''}:${empreinteAvec(base, 'exact', familleDe(system))}`;
+}
+
+// Texte de la demande d'un tour (dernier message utilisateur), pour /orphelins/resultat.
+const DEMANDE_MAX = 50_000;
+function demandeDe(messages) {
+  return extractText(messages.at(-1)?.content).slice(0, DEMANDE_MAX);
 }
 
 // Reprise auto du gateway : l'historique rejoue n'est pas forcement identique a l'original
@@ -2356,7 +2366,14 @@ async function reprendreOrphelin(res, o, { model, inputTokens, messages }) {
   // Bouton d'arret sur la reprise : sans marqueur, on tue le fils comme avant.
   const surFermeture = () => {
     o.abo = null;
-    if (o.etat === 'run' && o.vise() && !relanceEnCours()) tuerArbre(o.vise(), 'SIGKILL', { toutLeTour: true });
+    if (o.etat !== 'run' || !o.vise()) return;
+    if (!relanceEnCours()) { tuerArbre(o.vise(), 'SIGKILL', { toutLeTour: true }); return; }
+    // 2e relance pendant la reprise : on remet l'orphelin en place, sinon la reprise suivante ne le trouve plus.
+    o.emis = o.texte.length;
+    orphelins.set(o.cle, o);
+    o.armer();
+    console.warn(`[coupure] relance pendant la reprise : orphelin garde (${o.emis} car)`);
+    o.attente?.();
   };
   res.on('close', surFermeture);
   if (o.etat === 'run') {
@@ -2424,6 +2441,7 @@ function adopterTour(nom) {
   });
   suivi.drain();
   o = creerOrphelin(m.cle, texte, () => ({ pid: m.pid, tour: m.tour }), age);
+  o.demande = m.demande || '';
   o.surReprise = () => { try { tours.ecrireMeta(dir, { reclame: true }); } catch { /* dossier balaye */ } };
   const finir = () => {
     suivi.drain(); suivi.stop(); clearInterval(veille);
@@ -2512,6 +2530,7 @@ async function respondStreaming(res, { messagesTour, prompt, system, spec, image
     if (relanceEnCours() && cleOrph) {
       // Relance douce du gateway : le tour continue, le rejeu le reprendra.
       orph = creerOrphelin(cleOrph, outputText, () => child || emit.child || null);
+      orph.demande = demandeDe(messagesTour);
       orph.emis = outputText.length;
       console.warn(`[coupure] relance en cours : tour garde en orphelin (${outputText.length} car)`);
       return;
@@ -2548,7 +2567,7 @@ async function respondStreaming(res, { messagesTour, prompt, system, spec, image
       onDelta,
       onUsage: (u) => { vraiUsage = u; },
       abandon,
-      cleOrph, surArret,
+      cleOrph, surArret, demande: demandeDe(messagesTour),
     });
     child = emit.child || null;
     await promise;
@@ -2663,6 +2682,30 @@ app.post(['/steer', '/anthropic/steer'], (req, res) => {
   p.child.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content: contenu } })}\n`);
   console.log(`[steer] topic=${topic} injecte (${texte.length} car.)`);
   res.json({ ok: true });
+});
+
+// Gateway relance : une sous-tache delegate_task gardee en orphelin rend son resultat au
+// nouveau gateway (tools/async_delegation.py, _orphan_result). Trouve par le texte de sa demande.
+const RESULTAT_ATTENTE_MAX_MS = 15 * 60_000;
+app.post(['/orphelins/resultat', '/anthropic/orphelins/resultat'], async (req, res) => {
+  const texte = String(req.body?.texte || '').trim();
+  if (texte.length < 20) { res.status(400).json({ erreur: 'texte trop court' }); return; }
+  const o = [...orphelins.values()].find((x) => x.demande?.includes(texte));
+  if (!o) { res.status(404).json({ erreur: 'aucun orphelin' }); return; }
+  const fin = Date.now() + Math.min(Number(req.body?.attendre_ms) || 60_000, RESULTAT_ATTENTE_MAX_MS);
+  let parti = false;
+  res.on('close', () => { parti = true; });
+  while (o.etat === 'run' && Date.now() < fin && !parti) {
+    o.armer();
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  if (parti) return;
+  if (o.etat === 'run') { res.json({ etat: 'run', texte: o.texte }); return; }
+  liberer(o);
+  o.surReprise?.();
+  const err = o.fin.find(([e]) => e === 'error')?.[1]?.error?.message || null;
+  console.log(`[orphelin] resultat rendu au gateway (${o.texte.length} car${err ? ', erreur' : ''})`);
+  res.json({ etat: 'fini', texte: o.texte, erreur: err });
 });
 
 app.get(['/encours', '/anthropic/encours'], (_req, res) => {

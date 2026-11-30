@@ -79,4 +79,51 @@ const corps7 = JSON.stringify({ model: 'claude-opus-5', max_tokens: 100, stream:
     { role: 'user', content: '[System note: The previous turn was interrupted by a gateway restart; the gateway is now back online.]' }] });
 const t7 = await (await fetch(U, { method: 'POST', headers: { 'content-type': 'application/json' }, body: corps7 })).text();
 verifie(nb(t7, /AAA/g) === 0 && nb(t7, /BBB/g) === 1 && lancements().length === avant7, 'reprise : texte deja livre non rejoue, suite livree une fois');
+// 8. 2e restart pendant la reprise : l'orphelin doit rester reprenable (perdu le 30/11, restart de 21:32:41).
+writeFileSync(`${D}/gateway_state.json`, JSON.stringify({ gateway_state: 'draining' }));
+await raccrocher('Hermes QG, thread: 1010', 'tour long');
+await pause(300);
+const avant8 = lancements().length;
+const corps8 = JSON.stringify({ model: 'claude-opus-5', max_tokens: 100, stream: true, system: 'Hermes QG, thread: 1010',
+  messages: [{ role: 'user', content: 'un' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'tour long' },
+    { role: 'user', content: '[System note: The previous turn was interrupted by a gateway restart; the gateway is now back online.]' }] });
+{
+  const ac = new AbortController();
+  const r8 = await fetch(U, { method: 'POST', headers: { 'content-type': 'application/json' }, body: corps8, signal: ac.signal });
+  const dec = new TextDecoder(); let vu = '';
+  for await (const c of r8.body) { vu += dec.decode(c); if (vu.includes('AAA')) break; }
+  ac.abort();
+}
+await pause(300);
+const l8 = lancements();
+verifie(vivant(l8[l8.length - 1]), '2e restart pendant la reprise : fils vivant');
+writeFileSync(`${D}/gateway_state.json`, JSON.stringify({ gateway_state: 'running' }));
+const t8 = await (await fetch(U, { method: 'POST', headers: { 'content-type': 'application/json' }, body: corps8 })).text();
+verifie(nb(t8, /AAA/g) === 1 && nb(t8, /BBB/g) === 1 && lancements().length === avant8, '2e reprise : orphelin retrouve, suite livree, aucun second CLI');
+// 9. sous-taches delegate_task : sans topic, 1 seul message. 2 soeurs coupees par la relance
+// doivent survivre toutes les deux, et le gateway relit chaque resultat par /orphelins/resultat.
+writeFileSync(`${D}/gateway_state.json`, JSON.stringify({ gateway_state: 'draining' }));
+const enfant = async (but) => {
+  const ac = new AbortController();
+  const r9 = await fetch(U, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: ac.signal,
+    body: JSON.stringify({ model: 'claude-opus-5', max_tokens: 100, stream: true, system: 'You are a focused subagent.',
+      messages: [{ role: 'user', content: but }] }) });
+  const dec = new TextDecoder(); let vu = '';
+  for await (const c of r9.body) { vu += dec.decode(c); if (vu.includes('AAA')) break; }
+  ac.abort();
+};
+const avant9 = lancements().length;
+await Promise.all([enfant('Sous-tache numero un : audite le module paiement'), enfant('Sous-tache numero deux : audite le module stock')]);
+await pause(300);
+const l9 = lancements().slice(avant9);
+verifie(l9.length === 2 && l9.every(vivant), 'soeurs sans topic : 2 fils vivants apres la relance');
+writeFileSync(`${D}/gateway_state.json`, JSON.stringify({ gateway_state: 'running' }));
+const R = 'http://127.0.0.1:8981/orphelins/resultat';
+const lire = (texte) => fetch(R, { method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ texte, attendre_ms: 10_000 }) }).then(async (x) => ({ code: x.status, ...(await x.json()) }));
+const [a, b] = await Promise.all([lire('Sous-tache numero un : audite le module paiement'), lire('Sous-tache numero deux : audite le module stock')]);
+verifie(a.code === 200 && a.etat === 'fini' && a.texte === 'AAABBB' && b.code === 200 && b.texte === 'AAABBB', 'resultat : chaque soeur rendue en entier');
+verifie((await lire('Sous-tache numero un : audite le module paiement')).code === 404, 'resultat : orphelin libere apres lecture (404)');
+verifie((await lire('demande que personne na lancee')).code === 404, 'resultat : demande inconnue, 404');
+verifie(lancements().length === avant9 + 2, 'resultat : aucun CLI relance');
 process.exit(echecs ? 1 : 0);
