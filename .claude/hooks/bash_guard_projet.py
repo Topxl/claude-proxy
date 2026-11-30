@@ -204,7 +204,7 @@ for _seg in re.split(r"&&|\|\||;|\n|\|", cmd):
 # 2026-11-30 : hermes-gateway retire. Pendant son arret, gateway_state.json vaut
 # « draining » : claude-proxy garde le tour en orphelin et le nouveau gateway le
 # reprend (essai du restart brut le 30/11 : 159 car. rejoues, aucun doublon).
-_SERVICES_VITAUX = ("claude-proxy",)
+_SERVICES_VITAUX = ("claude-proxy", "hermes-gateway")
 # 2026-10-28 : verbe ET service dans le meme appel systemctl (7 faux refus
 # quand le verbe et le nom du service etaient dans 2 commandes differentes).
 _SYSTEMCTL = re.findall(
